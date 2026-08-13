@@ -7,6 +7,21 @@ return {
 			require("nvim-treesitter.install").update({ with_sync = true })()
 		end,
 	},
+  -- Currently not supporting the main brach of nvim-treesitter
+	-- {
+	-- 	"RRethy/nvim-treesitter-textsubjects",
+	-- 	config = function()
+	-- 		require("nvim-treesitter-textsubjects").configure({
+	-- 			prev_selection = ",",
+	-- 			keymaps = {
+	-- 				["."] = "textsubjects-smart",
+	-- 				[";"] = "textsubjects-container-outer",
+	-- 				["i;"] = "textsubjects-container-inner",
+	-- 			},
+	-- 		})
+	-- 	end,
+	-- 	dependencies = "nvim-treesitter/nvim-treesitter",
+	-- },
 	-- {
 	-- 	"neovim-treesitter/nvim-treesitter",
 	-- 	dependencies = { "neovim-treesitter/treesitter-parser-registry" },
