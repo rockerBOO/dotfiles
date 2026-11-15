@@ -67,8 +67,9 @@ def next_sunrise(now: datetime, lat: float, lon: float) -> datetime:
 class SleepMachine:
     """Decides when the lights dim, go off and come back on.
 
-    `step` only decides; `commit` applies the transition once the action
-    has actually succeeded, so a failed openrgb call is retried next poll.
+    `step` only decides; `commit` applies the transition. "on"/"off" are
+    committed only after the openrgb call succeeds, so failures retry next
+    poll; "dim" (best-effort streaming) is always committed.
     While the monitor is off the lights fade ("dim" at `level`) over `delay`
     seconds, then go "off".
     """
@@ -174,7 +175,9 @@ def check_settings(where: str, settings: object, allowed: set[str]) -> None:
     if "color" in settings and not isinstance(settings["color"], str):
         raise ValueError(f'{where}: color must be a string like "00FFFF"')
     for key in ("brightness", "speed", "zone"):
-        if key in settings and not isinstance(settings[key], int):
+        if key in settings and (
+            not isinstance(settings[key], int) or isinstance(settings[key], bool)
+        ):
             raise ValueError(f"{where}: {key} must be a whole number")
 
 
@@ -413,8 +416,7 @@ def main(argv: list[str] | None = None) -> int:
                 log.info("lights off; waking at %s", machine.wake_at.astimezone())
             else:
                 log.info("lights on (%s)", "monitor on" if connected else "sunrise")
-        # Fast polling only while still dimming; a failing "off" retries at the normal pace.
-        clock.sleep(FADE_INTERVAL if machine.fading and action != "off" else args.interval)
+        clock.sleep(FADE_INTERVAL if machine.fading else args.interval)
 
 
 if __name__ == "__main__":
