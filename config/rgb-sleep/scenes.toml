@@ -1,0 +1,21 @@
+# rgb-sleep scenes. Each [table] is a scene; each key is a device name exactly
+# as printed by `openrgb -l` (a name shared by several devices applies to all).
+# Settings: mode (required), color ("RRGGBB"), brightness, speed (0-100), zone.
+# Try changes with: rgb-sleep apply day
+#
+# Fade-out (monitor off): devices are dimmed smoothly by streaming colors, which
+# needs a mode that takes live colors ("direct"). A device that flashes on
+# every update can instead switch once to a firmware effect for the fade with
+# fade = { mode = ..., color = ... } (the keyboard breathes).
+
+[day]
+"ENE DRAM" = { mode = "direct", color = "00FFFF" }
+"ASUS TUF GeForce RTX 5070 Ti Gaming OC" = { mode = "direct", color = "00FFFF" }
+"MSI MAG B550 TOMAHAWK MAX WIFI (MS-7C91)" = { mode = "direct", color = "00FFFF" }
+"EVision Keyboard 0C45:652F" = { mode = "custom", color = "00FFFF", fade = { mode = "breathing", color = "00FFFF" } }
+
+[sleep]
+"ENE DRAM" = { mode = "off" }
+"ASUS TUF GeForce RTX 5070 Ti Gaming OC" = { mode = "off" }
+"MSI MAG B550 TOMAHAWK MAX WIFI (MS-7C91)" = { mode = "off" }
+"EVision Keyboard 0C45:652F" = { mode = "custom", color = "000000" }  # no Off mode

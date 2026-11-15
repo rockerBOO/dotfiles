@@ -1,0 +1,10 @@
+[Unit]
+Description=OpenRGB SDK server (detects RGB hardware once so CLI calls are fast)
+
+[Service]
+ExecStart=/usr/bin/openrgb --server
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

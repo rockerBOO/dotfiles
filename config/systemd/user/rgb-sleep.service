@@ -1,0 +1,14 @@
+[Unit]
+Description=Turn RGB off when the monitor is off, back on at sunrise
+Wants=openrgb-server.service
+After=openrgb-server.service
+
+[Service]
+ExecStart=%h/.local/bin/uv run --script %h/.local/bin/rgb-sleep
+Restart=on-failure
+RestartSec=10
+# uv exits 143 when stopped by SIGTERM
+SuccessExitStatus=143
+
+[Install]
+WantedBy=default.target

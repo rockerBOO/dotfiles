@@ -1,0 +1,421 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
+"""Turn RGB lighting off when the monitor is off, back on at sunrise."""
+
+import argparse
+import logging
+import math
+import re
+import socket
+import struct
+import subprocess
+import sys
+import time as clock
+import tomllib
+from collections.abc import Callable
+from datetime import date, datetime, time, timedelta, timezone
+from pathlib import Path
+
+log = logging.getLogger("rgb-sleep")
+
+ZENITH = 90.833  # official sunrise: refraction + solar disc radius
+
+
+def sunrise_utc(day: date, lat: float, lon: float) -> datetime:
+    """Sunrise for `day` at (lat, lon) using the NOAA approximation (~1 min)."""
+    g = 2 * math.pi / 365 * (day.timetuple().tm_yday - 1)
+    eqtime = 229.18 * (
+        0.000075
+        + 0.001868 * math.cos(g)
+        - 0.032077 * math.sin(g)
+        - 0.014615 * math.cos(2 * g)
+        - 0.040849 * math.sin(2 * g)
+    )
+    decl = (
+        0.006918
+        - 0.399912 * math.cos(g)
+        + 0.070257 * math.sin(g)
+        - 0.006758 * math.cos(2 * g)
+        + 0.000907 * math.sin(2 * g)
+        - 0.002697 * math.cos(3 * g)
+        + 0.00148 * math.sin(3 * g)
+    )
+    phi = math.radians(lat)
+    x = math.cos(math.radians(ZENITH)) / (math.cos(phi) * math.cos(decl)) - math.tan(
+        phi
+    ) * math.tan(decl)
+    if not -1 <= x <= 1:
+        raise ValueError(f"no sunrise at lat {lat} on {day}")
+    hour_angle = math.degrees(math.acos(x))
+    minutes = 720 - 4 * (lon + hour_angle) - eqtime
+    return datetime.combine(day, time(), timezone.utc) + timedelta(minutes=minutes)
+
+
+def next_sunrise(now: datetime, lat: float, lon: float) -> datetime:
+    """First sunrise strictly after `now` (an aware datetime)."""
+    day = now.astimezone(timezone.utc).date()
+    for offset in range(3):
+        rise = sunrise_utc(day + timedelta(days=offset), lat, lon)
+        if rise > now:
+            return rise
+    raise ValueError(f"no sunrise found after {now}")
+
+
+class SleepMachine:
+    """Decides when the lights dim, go off and come back on.
+
+    `step` only decides; `commit` applies the transition once the action
+    has actually succeeded, so a failed openrgb call is retried next poll.
+    While the monitor is off the lights fade ("dim" at `level`) over `delay`
+    seconds, then go "off".
+    """
+
+    def __init__(self, delay: float, wake_time: Callable[[datetime], datetime], dim_step: float = 0.01):
+        self.delay = delay
+        self.wake_time = wake_time
+        self.dim_step = dim_step  # smallest level drop worth a "dim"
+        self.asleep = False
+        self.armed = True  # False after a sunrise wake until the monitor is seen on
+        self.off_since: datetime | None = None
+        self.wake_at: datetime | None = None
+        self.level = 1.0  # target of a pending "dim"
+        self.dim_level = 1.0  # last applied dim; 1.0 means not dimmed
+
+    def step(self, now: datetime, connected: bool) -> str | None:
+        if connected:
+            self.off_since = None
+            self.armed = True
+            return "on" if self.asleep or self.dim_level < 1.0 else None
+        if self.asleep:
+            return "on" if now >= self.wake_at else None
+        if not self.armed:
+            return None
+        if self.off_since is None:
+            self.off_since = now
+        elapsed = (now - self.off_since).total_seconds()
+        if elapsed >= self.delay:
+            return "off"
+        self.level = round(1 - elapsed / self.delay, 3)
+        return "dim" if round(self.dim_level - self.level, 3) >= self.dim_step else None
+
+    def commit(self, action: str, now: datetime, connected: bool) -> None:
+        if action == "dim":
+            self.dim_level = self.level
+            return
+        self.dim_level = 1.0
+        if action == "off":
+            self.asleep = True
+            self.wake_at = self.wake_time(now)
+        else:
+            self.asleep = False
+            self.wake_at = None
+            self.off_since = None
+            self.armed = connected
+
+    @property
+    def fading(self) -> bool:
+        """True while the monitor is off and the lights are fading out."""
+        return self.off_since is not None and not self.asleep and self.armed
+
+
+def read_connected(path: Path) -> bool:
+    """True unless the DRM connector reports `disconnected`.
+
+    Unreadable status counts as connected so we fail toward lights on.
+    """
+    try:
+        return path.read_text().strip() != "disconnected"
+    except OSError as e:
+        log.warning("cannot read %s (%s); treating monitor as on", path, e)
+        return True
+
+
+DEFAULT_SCENES = Path.home() / ".config" / "rgb-sleep" / "scenes.toml"
+SLEEP_SCENE = "sleep"
+WAKE_SCENE = "day"
+SCENE_KEYS = {"mode", "color", "brightness", "speed", "zone"}
+DEVICE_KEYS = SCENE_KEYS | {"fade"}
+DEVICE_LINE = re.compile(r"^(\d+): (.+)$")
+
+
+def openrgb(args: list[str], binary: str = "openrgb") -> str | None:
+    """Run openrgb and return its stdout, or None (logged) on failure."""
+    cmd = [binary, *args]
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        log.error("%s failed: %s", " ".join(cmd), e)
+        return None
+    if result.returncode != 0:
+        log.error(
+            "%s exited %d: %s", " ".join(cmd), result.returncode, result.stderr.strip()
+        )
+        return None
+    return result.stdout
+
+
+def parse_device_list(text: str) -> list[tuple[int, str]]:
+    """Parse `openrgb -l` output ("0: ENE DRAM") into (index, name) pairs."""
+    return [
+        (int(m[1]), m[2]) for line in text.splitlines() if (m := DEVICE_LINE.match(line))
+    ]
+
+
+def check_settings(where: str, settings: object, allowed: set[str]) -> None:
+    """Validate one device's settings table. Raises ValueError."""
+    if not isinstance(settings, dict) or not isinstance(settings.get("mode"), str):
+        raise ValueError(f'{where}: needs at least mode = "..."')
+    unknown = set(settings) - allowed
+    if unknown:
+        raise ValueError(f"{where}: unknown keys {sorted(unknown)}")
+    if "color" in settings and not isinstance(settings["color"], str):
+        raise ValueError(f'{where}: color must be a string like "00FFFF"')
+    for key in ("brightness", "speed", "zone"):
+        if key in settings and not isinstance(settings[key], int):
+            raise ValueError(f"{where}: {key} must be a whole number")
+
+
+def load_scenes(path: Path) -> dict[str, dict[str, dict]]:
+    """Read and validate the scenes file. Raises OSError or ValueError."""
+    with path.open("rb") as f:
+        scenes = tomllib.load(f)
+    for scene, devices in scenes.items():
+        if not isinstance(devices, dict):
+            raise ValueError(f"[{scene}] must be a table of devices")
+        for device, settings in devices.items():
+            where = f"[{scene}] {device!r}"
+            check_settings(where, settings, DEVICE_KEYS)
+            if "fade" in settings:
+                check_settings(f"{where} fade", settings["fade"], SCENE_KEYS)
+    return scenes
+
+
+def scene_args(scene: dict[str, dict], devices: list[tuple[int, str]]) -> list[str]:
+    """Build one openrgb argument list setting every device in the scene."""
+    args: list[str] = []
+    for name, settings in scene.items():
+        indexes = [i for i, n in devices if n == name]
+        if not indexes:
+            log.warning("device %r not found; skipping", name)
+        for i in indexes:
+            args += ["-d", str(i)]
+            if "zone" in settings:
+                args += ["-z", str(settings["zone"])]
+            args += ["-m", settings["mode"]]
+            for key, flag in (("color", "-c"), ("brightness", "-b"), ("speed", "-s")):
+                if key in settings:
+                    args += [flag, str(settings[key])]
+    return args
+
+
+GAMMA = 2.2  # perceptual brightness curve for fading
+HEX_COLOR = re.compile(r"^[0-9A-Fa-f]{6}$")
+
+
+FADE_INTERVAL = 0.05  # poll/stream period while fading, seconds
+SDK_PORT = 6742
+SET_CLIENT_NAME = 50
+UPDATE_LEDS = 1050
+LED_NAME = re.compile(r"'[^']*'")
+
+
+def parse_led_counts(text: str) -> dict[int, int]:
+    """LED count per device index from `openrgb -ld` output."""
+    counts: dict[int, int] = {}
+    device = None
+    for line in text.splitlines():
+        if m := DEVICE_LINE.match(line):
+            device = int(m[1])
+        elif device is not None and line.strip().startswith("LEDs:"):
+            counts[device] = len(LED_NAME.findall(line))
+    return counts
+
+
+def hex_rgb(color: str) -> tuple[int, int, int] | None:
+    """First RRGGBB of a color setting as (r, g, b), or None if not hex."""
+    first = color.split(",")[0]
+    if not HEX_COLOR.match(first):
+        return None
+    return int(first[0:2], 16), int(first[2:4], 16), int(first[4:6], 16)
+
+
+class SdkClient:
+    """Minimal OpenRGB SDK client that only sets LED colors, never modes."""
+
+    def __init__(self, host: str = "127.0.0.1", port: int = SDK_PORT):
+        self.sock = socket.create_connection((host, port), timeout=2)
+        try:
+            self._send(0, SET_CLIENT_NAME, b"rgb-sleep\0")
+        except OSError:
+            self.sock.close()
+            raise
+
+    def _send(self, device: int, packet_id: int, data: bytes) -> None:
+        self.sock.sendall(b"ORGB" + struct.pack("<III", device, packet_id, len(data)) + data)
+
+    def update_leds(self, device: int, count: int, rgb: tuple[int, int, int]) -> None:
+        body = struct.pack("<H", count) + bytes([*rgb, 0]) * count
+        self._send(device, UPDATE_LEDS, struct.pack("<I", 4 + len(body)) + body)
+
+    def close(self) -> None:
+        self.sock.close()
+
+
+class Fader:
+    """One fade-out: firmware fade modes once, then colors streamed over the SDK.
+
+    Streaming problems are logged once and the fade is skipped; the caller's
+    sleep/day applies still happen.
+    """
+
+    def __init__(self, binary: str = "openrgb", dry_run: bool = False,
+                 connect: Callable[[], SdkClient] = SdkClient):
+        self.binary = binary
+        self.dry_run = dry_run
+        self.connect = connect
+        self.client: SdkClient | None = None
+        self.targets: list[tuple[int, int, tuple[int, int, int]]] = []
+
+    def start(self, scene: dict[str, dict]) -> None:
+        listing = openrgb(["-ld"], self.binary)
+        if listing is None:
+            log.warning("cannot list devices; fade skipped")
+            return
+        devices = parse_device_list(listing)
+        counts = parse_led_counts(listing)
+        fade_modes = {name: s["fade"] for name, s in scene.items() if "fade" in s}
+        args = scene_args(fade_modes, devices)
+        for name, settings in scene.items():
+            rgb = hex_rgb(settings.get("color", ""))
+            if "fade" in settings or rgb is None:
+                continue
+            self.targets += [(i, counts[i], rgb) for i, n in devices if n == name and counts.get(i)]
+        if self.dry_run:
+            log.info("dry run: fade modes %s; streaming to %s", args, self.targets)
+            return
+        if args:
+            openrgb(args, self.binary)
+        try:
+            self.client = self.connect()
+        except OSError as e:
+            log.warning("cannot reach OpenRGB server (%s); fade skipped", e)
+
+    def set_level(self, level: float) -> None:
+        if self.client is None:
+            return
+        factor = level**GAMMA
+        try:
+            for device, count, rgb in self.targets:
+                self.client.update_leds(device, count, tuple(round(c * factor) for c in rgb))
+        except OSError as e:
+            log.warning("lost OpenRGB server (%s); fade stopped", e)
+            self.close()
+
+    def close(self) -> None:
+        if self.client is not None:
+            self.client.close()
+            self.client = None
+
+
+def apply_scene(path: Path, name: str, dry_run: bool = False, binary: str = "openrgb") -> bool:
+    """Push scene `name` from the scenes file to the hardware."""
+    try:
+        scene = load_scenes(path)[name]
+    except KeyError:
+        log.error("no scene %r in %s", name, path)
+        return False
+    except (OSError, ValueError) as e:
+        log.error("cannot load %s: %s", path, e)
+        return False
+    listing = openrgb(["-l"], binary)
+    if listing is None:
+        return False
+    args = scene_args(scene, parse_device_list(listing))
+    if not args:
+        log.error("scene %r matched no devices", name)
+        return False
+    if dry_run:
+        log.info("dry run: %s", " ".join([binary, *args]))
+        return True
+    return openrgb(args, binary) is not None
+
+
+def parse_args(argv: list[str] | None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(description=__doc__, usage="%(prog)s [options] [apply SCENE]")
+    p.add_argument(
+        "command", nargs="*",
+        help="'apply SCENE' applies one scene and exits; with no command, run the daemon",
+    )
+    p.add_argument("--connector", default="card1-DP-3", help="DRM connector to watch")
+    p.add_argument("--delay", type=float, default=30, help="seconds to fade out before sleep")
+    p.add_argument("--interval", type=float, default=1, help="poll interval, seconds")
+    p.add_argument("--lat", type=float, default=40.71)
+    p.add_argument("--lon", type=float, default=-74.01, help="east positive")
+    p.add_argument("--scenes", type=Path, default=DEFAULT_SCENES, help="scenes file (TOML)")
+    p.add_argument("--dry-run", action="store_true", help="log actions, don't change lights")
+    args = p.parse_intermixed_args(argv)
+    if args.command and (len(args.command) != 2 or args.command[0] != "apply"):
+        p.error("expected 'apply SCENE' or no command")
+    return args
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    if args.command:
+        return 0 if apply_scene(args.scenes, args.command[1], args.dry_run) else 1
+    try:
+        scenes = load_scenes(args.scenes)
+    except (OSError, ValueError) as e:
+        log.error("cannot load %s: %s", args.scenes, e)
+        return 1
+    missing = {SLEEP_SCENE, WAKE_SCENE} - scenes.keys()
+    if missing:
+        log.error("%s is missing scene(s): %s", args.scenes, ", ".join(sorted(missing)))
+        return 1
+    status = Path("/sys/class/drm") / args.connector / "status"
+    machine = SleepMachine(args.delay, lambda now: next_sunrise(now, args.lat, args.lon), dim_step=0.002)
+    scene_for = {"off": SLEEP_SCENE, "on": WAKE_SCENE}
+    log.info(
+        "watching %s: %r after %.0fs off, %r when it returns or at sunrise (%.2f, %.2f); "
+        "scenes from %s",
+        status, SLEEP_SCENE, args.delay, WAKE_SCENE, args.lat, args.lon, args.scenes,
+    )
+    fader: Fader | None = None
+    while True:
+        now = datetime.now(timezone.utc)
+        connected = read_connected(status)
+        action = machine.step(now, connected)
+        if action == "dim":
+            if fader is None:
+                log.info("monitor off; fading out over %.0fs", args.delay)
+                fader = Fader(dry_run=args.dry_run)
+                try:
+                    fader.start(load_scenes(args.scenes)[WAKE_SCENE])
+                except (KeyError, OSError, ValueError) as e:
+                    log.warning("cannot load %r scene (%s); fade skipped", WAKE_SCENE, e)
+            fader.set_level(machine.level)
+            machine.commit(action, now, connected)  # streaming is best effort, never retried
+        elif action:
+            if action == "on" and fader is not None:
+                fader.set_level(1.0)  # queued dim frames must not land after the restore
+            if not apply_scene(args.scenes, scene_for[action], args.dry_run):
+                clock.sleep(args.interval)
+                continue
+            machine.commit(action, now, connected)
+            if fader is not None:
+                fader.close()
+                fader = None
+            if action == "off":
+                log.info("lights off; waking at %s", machine.wake_at.astimezone())
+            else:
+                log.info("lights on (%s)", "monitor on" if connected else "sunrise")
+        # Fast polling only while still dimming; a failing "off" retries at the normal pace.
+        clock.sleep(FADE_INTERVAL if machine.fading and action != "off" else args.interval)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
